@@ -38,6 +38,8 @@ logging.basicConfig(level=logging.DEBUG)
 # assorted libraries
 SERVICE_VERSION = "v1"
 APOD_METHOD_NAME = "apod"
+# APOD published its first image on 1995-06-16; dates before this have no entry.
+APOD_FIRST_DATE = date(1995, 6, 16)
 ALLOWED_APOD_FIELDS = [
     "concept_tags",
     "date",
@@ -86,6 +88,39 @@ def _validate(data):
     return True
 
 
+def _validate_date(input_date):
+    """Validate a user-supplied APOD date and return it in legacy YYMMDD form.
+
+    Accepts the documented ``YYYY-MM-DD`` format or the legacy ``YYMMDD`` form.
+    Raises ``ValueError`` (surfaced to the client as HTTP 400) when the value
+    cannot be parsed as a calendar date or falls outside the range APOD covers.
+    This keeps a malformed ``date`` parameter from reaching the upstream request
+    and surfacing to the caller as an opaque HTTP 500.
+
+    :param input_date: the raw ``date`` query-string value
+    :return: the date as a ``YYMMDD`` string
+    """
+    try:
+        if "-" in input_date:
+            parsed = datetime.strptime(input_date, "%Y-%m-%d").date()
+        else:
+            parsed = datetime.strptime(input_date, "%y%m%d").date()
+    except (ValueError, TypeError):
+        raise ValueError(
+            "date must be a valid calendar date in YYYY-MM-DD format; "
+            f"'{input_date}' could not be parsed"
+        )
+
+    today = date.today()
+    if parsed < APOD_FIRST_DATE or parsed > today:
+        raise ValueError(
+            f"date must be between {APOD_FIRST_DATE.isoformat()} and "
+            f"{today.isoformat()}"
+        )
+
+    return parsed.strftime("%y%m%d")
+
+
 def _gen_date_after_date(start_date: datetime) -> datetime:
     import random
     from datetime import timedelta
@@ -112,6 +147,15 @@ def _get_json_for_date(input_date):
         f"https://science.nasa.gov/wp-json/wp/v2/apod-basic/{input_date}"
     )
     json_response = data.json()
+
+    # The upstream returns an error object (or an empty result) rather than an
+    # APOD entry when no picture exists for the date. Guard against that so a
+    # missing entry becomes a clean 404 instead of a KeyError / HTTP 500.
+    if not isinstance(json_response, dict) or "hdurl" not in json_response:
+        return _abort(
+            404, "No APOD entry is available for the requested date.", usage=False
+        )
+
     json_response["url"] = json_response["hdurl"]
     json_response["service_version"] = SERVICE_VERSION
 
@@ -233,8 +277,7 @@ def apod():
         if not count and not start_date and not end_date:
             if not input_date:
                 input_date = date.today().strftime("%y%m%d")
-            if "-" in input_date:
-                input_date = str(input_date).replace("-", "")[2:]
+            input_date = _validate_date(input_date)
             return _get_json_for_date(input_date)
 
         elif not input_date and not start_date and not end_date and count:
